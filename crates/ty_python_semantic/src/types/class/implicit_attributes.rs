@@ -6,7 +6,7 @@ use super::{MethodDecorator, static_literal::StaticClassLiteral};
 use crate::{
     Db, ProgramEnvironment, TypeQualifiers, attribute_assignments, attribute_declarations,
     place::{Place, Provenance},
-    reachability::binding_reachability,
+    reachability::{binding_reachability, evaluate_reachability},
     types::{
         KnownClass, Truthiness, Type, TypeContext, UnionBuilder,
         annotation_target::is_final_attribute_initializer,
@@ -196,6 +196,25 @@ impl<'db> StaticClassLiteral<'db> {
             }
         };
 
+        // Like a variable binding, an attribute assignment or declaration that no control flow path
+        // reaches does not define anything. For example, on a platform other than Linux:
+        //
+        // ```python
+        // class C:
+        //     def __init__(self) -> None:
+        //         if sys.platform != "linux":
+        //             raise NotImplementedError
+        //         self.x = 1
+        // ```
+        //
+        // `C` has no attribute `x`. Inferring such an assignment cannot recover the attribute
+        // anyway: a value that reads a place, such as `self.y + 1`, has type `Never` there, and
+        // `Never` contributes nothing to the attribute's type.
+        let is_unreachable_in_method = |scope_id, reachability_constraint| {
+            evaluate_reachability(db, index.use_def_map(db, scope_id), reachability_constraint)
+                .is_always_false()
+        };
+
         // First check declarations
         for (attribute_declarations, method_scope_id) in
             attribute_declarations(db, class_body_scope, name)
@@ -213,6 +232,13 @@ impl<'db> StaticClassLiteral<'db> {
                 let DefinitionKind::AnnotatedAssignment(assignment) = declaration.kind(db) else {
                     continue;
                 };
+
+                if is_unreachable_in_method(
+                    method_scope_id,
+                    attribute_declaration.reachability_constraint,
+                ) {
+                    continue;
+                }
 
                 // We found an annotated assignment of one of the following forms (using 'self' in these
                 // examples, but we support arbitrary names for the first parameters of methods):
@@ -284,8 +310,17 @@ impl<'db> StaticClassLiteral<'db> {
                     continue;
                 };
 
+                // An augmented assignment does not establish the attribute, and if it is
+                // unreachable, the type inferred for it once lookup finds the attribute is `Never`.
                 if matches!(binding.kind(db), DefinitionKind::AugmentedAssignment(_)) {
                     augmented_bindings.push(binding);
+                    continue;
+                }
+
+                if is_unreachable_in_method(
+                    attribute_binding_scope_id,
+                    attribute_assignment.reachability_constraint,
+                ) {
                     continue;
                 }
 

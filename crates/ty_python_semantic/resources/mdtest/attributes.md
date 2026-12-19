@@ -1032,6 +1032,9 @@ reveal_type(C().x)  # revealed: Unknown
 
 #### Attributes defined in statically-known-to-be-false branches
 
+An attribute assignment or declaration that is unreachable within its method does not define the
+attribute, just as a variable binding in unreachable code does not define the variable.
+
 ```py
 class C:
     def __init__(self) -> None:
@@ -1042,8 +1045,8 @@ class C:
         if (2 + 3) < 4:
             self.x: str = "a"
 
-# TODO: this would ideally raise a `missing-attribute` error
-reveal_type(C().x)  # revealed: str
+# error: [missing-attribute]
+reveal_type(C().x)  # revealed: Unknown
 ```
 
 ```py
@@ -1071,16 +1074,99 @@ class C:
         def set_e(self, e: str) -> None:
             self.e = e
 
-# TODO: this would ideally be `int`
-reveal_type(C(True).a)  # revealed: int | str
-# TODO: this would ideally raise a `missing-attribute` error
-reveal_type(C(True).b)  # revealed: int
+reveal_type(C(True).a)  # revealed: int
+# error: [missing-attribute]
+reveal_type(C(True).b)  # revealed: Unknown
 reveal_type(C(True).c)  # revealed: int | str
 # TODO: ideally this would be `str`, but we don't attempt to analyze control flow within methods
 # that closely; all reachable attribute assignments are included.
 reveal_type(C(True).d)  # revealed: int | str
 # error: [missing-attribute]
 reveal_type(C(True).e)  # revealed: Unknown
+```
+
+#### Attributes assigned after a platform check
+
+This is a regression test for <https://github.com/astral-sh/ty/issues/2281>. On a platform where
+`sys.platform == "darwin"` holds, no assignment after the `raise` is reachable. None of them defines
+an attribute, regardless of whether the assigned value reads another attribute. Inside the
+unreachable code, `self` has type `Never`, and so does `self.first + 1`.
+
+```toml
+[environment]
+python-platform = "darwin"
+```
+
+```py
+import sys
+
+class LinuxOnly:
+    def __init__(self, value: int) -> None:
+        if sys.platform == "darwin":
+            raise ValueError("Linux only")
+        self.first = 1
+        self.second = self.first + 1
+        self.third = value
+
+    def use(self) -> int:
+        # error: [missing-attribute] "Object of type `Self@use` has no attribute `first`"
+        # error: [missing-attribute] "Object of type `Self@use` has no attribute `second`"
+        return self.first + self.second
+
+# error: [missing-attribute]
+reveal_type(LinuxOnly(1).first)  # revealed: Unknown
+# error: [missing-attribute]
+reveal_type(LinuxOnly(1).second)  # revealed: Unknown
+# error: [missing-attribute]
+reveal_type(LinuxOnly(1).third)  # revealed: Unknown
+
+class DarwinOnly:
+    def __init__(self, value: int) -> None:
+        if sys.platform != "darwin":
+            raise ValueError("macOS only")
+        self.first = 1
+        self.second = self.first + 1
+        self.third = value
+
+reveal_type(DarwinOnly(1).first)  # revealed: int
+reveal_type(DarwinOnly(1).second)  # revealed: int
+reveal_type(DarwinOnly(1).third)  # revealed: int
+```
+
+#### Attributes assigned after code made unreachable by `hasattr` narrowing
+
+`hasattr` narrowing can make later code unreachable as well. On a platform where `os` has no
+`O_PATH` member, `os` narrows to `Never` after the check, and so does the result of
+`os.open(path, os.O_PATH)`. A condition of type `Never` makes both of its branches unreachable, so
+no assignment after it defines an attribute. Assignments before it remain reachable.
+
+```toml
+[environment]
+python-platform = "darwin"
+```
+
+```py
+import os
+
+class PathHandle:
+    def __init__(self, path: str) -> None:
+        if not hasattr(os, "O_PATH"):
+            raise ValueError("Linux only")
+        self.path = path
+        fd = os.open(path, os.O_PATH)
+        if fd < 0:
+            raise OSError
+        self.flags = 0
+        self.name_length = len(self.path)
+        self.fd = fd
+
+reveal_type(PathHandle("").path)  # revealed: str
+# error: [missing-attribute]
+reveal_type(PathHandle("").flags)  # revealed: Unknown
+# error: [missing-attribute]
+reveal_type(PathHandle("").name_length)  # revealed: Unknown
+# error: [missing-attribute]
+reveal_type(PathHandle("").fd)  # revealed: Unknown
 ```
 
 #### Attributes considered always bound
@@ -5538,7 +5624,9 @@ class H:
 ```
 
 An attribute definition can be guarded by a condition involving that attribute. This is a regression
-test for <https://github.com/astral-sh/ty/issues/692>:
+test for <https://github.com/astral-sh/ty/issues/692>. The declaration of `x` is reachable only if
+`not self.x` can be true, which depends on the type of `x` itself, so `x` is only possibly defined.
+`check` always returns `False`, so the assignment to `y` is unreachable and does not define `y`.
 
 ```py
 from typing import Literal
@@ -5548,14 +5636,17 @@ def check(x) -> Literal[False]:
 
 class Toggle:
     def __init__(self: "Toggle"):
+        # error: [possibly-missing-attribute]
         if not self.x:
             self.x: Literal[True] = True
+        # error: [missing-attribute]
         if check(self.y):
             self.y = True
 
-# Literal[True] or undefined
-reveal_type(Toggle().x)  # revealed: Unknown | Literal[True]
-reveal_type(Toggle().y)  # revealed: bool
+# error: [possibly-missing-attribute]
+reveal_type(Toggle().x)  # revealed: Literal[True]
+# error: [missing-attribute]
+reveal_type(Toggle().y)  # revealed: Unknown
 ```
 
 Make sure that the growing union of literals `Literal[0, 1, 2, ...]` collapses to `int` during

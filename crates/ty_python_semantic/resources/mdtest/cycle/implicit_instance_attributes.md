@@ -760,8 +760,7 @@ reveal_type(Context.current)  # revealed: None | Unknown
 class ChildContext(Context):
     @classmethod
     def get(cls):
-        # TODO: This should include `None | Unknown`, not be `Never`.
-        reveal_type(cls.current)  # revealed: Never
+        reveal_type(cls.current)  # revealed: None | Unknown | ChildContext
         if not isinstance(cls.current, ChildContext):  # ok
             cls.current = ChildContext()  # ok
 ```
@@ -785,8 +784,8 @@ reveal_type(Context.current)  # revealed: int
 class ChildContext(Context):
     @classmethod
     def get(cls):
-        # TODO: This should be `int`, not `Never`.
-        reveal_type(cls.current)  # revealed: Never
+        # TODO: This should be `int`.
+        reveal_type(cls.current)  # revealed: int | ChildContext
         if not isinstance(cls.current, ChildContext):
             # TODO: Report an invalid-assignment error for assigning `ChildContext` to `int`.
             cls.current = ChildContext()
